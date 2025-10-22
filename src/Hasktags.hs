@@ -17,14 +17,14 @@ module Hasktags (
   dirToFiles
 ) where
 import           Control.Monad              (when)
-import           Control.Arrow              ((***))
 import qualified Data.ByteString.Char8 as BS (ByteString, readFile, unpack)
 import qualified Data.ByteString.UTF8  as BS8 (fromString)
 import           Data.Char                  (isSpace)
 import           Data.String                (IsString(..))
-import           Data.List                  (isPrefixOf, isSuffixOf, groupBy,
-                                             tails, nub)
-import           Data.Maybe                 (maybeToList)
+import           Data.List                  (findIndex, isPrefixOf, isSuffixOf,
+                                             tails, nub, scanl', unfoldr)
+import qualified Data.List.NonEmpty as NE
+import           Data.Maybe                 (mapMaybe, maybeToList)
 import           DebugShow                  (trace_)
 import           System.Directory           (doesDirectoryExist, doesFileExist,
                                              getDirectoryContents,
@@ -150,6 +150,14 @@ isNewLine Nothing (NewLine _)   = True
 isNewLine (Just c) (NewLine c') = c == c'
 isNewLine _ _                   = False
 
+_TokenName :: Token -> Maybe String
+_TokenName (Token s _) = Just s
+_TokenName _           = Nothing
+
+_NewLine :: Maybe Int -> Token -> Maybe Int
+_NewLine m t@(NewLine i) | isNewLine m t = Just i
+_NewLine _ _                             = Nothing
+
 trimNewlines :: [Token] -> [Token]
 trimNewlines = filter (not . isNewLine Nothing)
 
@@ -215,8 +223,7 @@ findThingsInBS filename bs = do
         let aslines = lines $ BS.unpack bs
 
         let stripNonHaskellLines = let
-                  emptyLine = all (all isSpace . tokenString)
-                            . filter (not . isNewLine Nothing)
+                  emptyLine = all (all isSpace . tokenString) . trimNewlines
                   cppLine (_nl:t:_) = ("#" `isPrefixOf`) $ tokenString t
                   cppLine _         = False
                 in filter (not . emptyLine) . filter (not . cppLine)
@@ -258,27 +265,27 @@ findThingsInBS filename bs = do
         --     z = 20
         -- won't be found as function
         let topLevelIndent = debugStep "top level indent" $ getTopLevelIndent isLiterate tokenLines
-        let sections = map tail -- strip leading NL (no longer needed)
+        let sections = map (drop 1) -- strip leading NL (no longer needed)
                        $ filter (not . null)
                        $ splitByNL (Just topLevelIndent )
                        $ concat (trace_ "tokenLines" tokenLines tokenLines)
         -- only take one of
         -- a 'x' = 7
         -- a _ = 0
-        let filterAdjacentFuncImpl = map head . groupBy (\(FoundThing t1 n1 (Pos f1 _ _ _))
-                                                          (FoundThing t2 n2 (Pos f2 _ _ _))
-                                                          -> f1 == f2
-                                                            && n1 == n2
-                                                            && areFuncImpls t1 t2)
+        let filterAdjacentFuncImpl = map NE.head . NE.groupBy (
+              \(FoundThing t1 n1 (Pos f1 _ _ _))
+               (FoundThing t2 n2 (Pos f2 _ _ _))
+               -> f1 == f2 && n1 == n2 && areFuncImpls t1 t2)
             areFuncImpls (FTFuncImpl _) (FTFuncImpl _) = True
             areFuncImpls _ _                           = False
 
-        let iCI = map head . groupBy (\(FoundThing t1 n1 (Pos f1 l1 _ _))
-                                       (FoundThing t2 n2 (Pos f2 l2 _ _))
-                                       -> f1 == f2
-                                         && n1 == n2
-                                         && skipCons t1 t2
-                                         && ((<= 7) $ abs $ l2 - l1))
+        let iCI = map NE.head . NE.groupBy (
+                \(FoundThing t1 n1 (Pos f1 l1 _ _))
+                 (FoundThing t2 n2 (Pos f2 l2 _ _))
+                 -> f1 == f2
+                    && n1 == n2
+                    && skipCons t1 t2
+                    && ((<= 7) $ abs $ l2 - l1))
             skipCons FTData (FTCons _ _)       = False
             skipCons FTDataGADT (FTConsGADT _) = False
             skipCons _ _                       = True
@@ -412,12 +419,13 @@ findstuff xs scope =
 findFuncTypeDefs :: [Token] -> [Token] -> Scope -> [FoundThing]
 findFuncTypeDefs found (t@(Token _ _): Token "," _ :xs) scope =
           findFuncTypeDefs (t : found) xs scope
-findFuncTypeDefs found (t@(Token _ _): Token "::" _ : sig) scope =
-          map (\(Token name p) -> FoundThing (FTFuncTypeDef (concatTokens sig) scope) name p) (t:found)
+findFuncTypeDefs found (t@(Token _ _): Token "::" _ : sig) scope = [
+          FoundThing (FTFuncTypeDef (concatTokens sig) scope) name p
+          | Token name p <- (t:found)]
 findFuncTypeDefs found xs@(Token "(" _ :_) scope =
           case break myBreakF xs of
             (inner@(Token _ p : _), rp : xs') ->
-              let merged = Token ( concatMap (\(Token x _) -> x) $ inner ++ [rp] ) p
+              let merged = Token ( concat . mapMaybe _TokenName $ inner ++ [rp] ) p
               in if any (isNewLine Nothing) inner
                    then []
                    else findFuncTypeDefs found (merged : xs') scope
@@ -433,8 +441,7 @@ fromWhereOn (_: xs@(NewLine _ : _)) scope =
              concatMap (flip findstuff scope . tail')
              $ splitByNL (Just ( minimum
                                 . (10000:)
-                                . map (\(NewLine i) -> i)
-                                . filter (isNewLine Nothing) $ xs)) xs
+                                . mapMaybe (_NewLine Nothing) $ xs)) xs
 fromWhereOn (_:xw) scope = findstuff xw scope
 
 findFunc :: [Token] -> Scope -> [FoundThing]
@@ -497,9 +504,8 @@ splitByNL _ _ = []
 getTopLevelIndent :: Bool -> [[Token]] -> Int
 getTopLevelIndent _ [] = 0 -- (no import found, assuming indent 0: this can be
                            -- done better but should suffice for most needs
-getTopLevelIndent isLiterate ((nl:next:_):xs) = if "import" == tokenString next
-                          then let (NewLine i) = nl in i
-                          else getTopLevelIndent isLiterate xs
+getTopLevelIndent _ ((nl:next:_):_) |
+  "import" == tokenString next, (NewLine i) <- nl = i
 getTopLevelIndent isLiterate (_:xs) = getTopLevelIndent isLiterate xs
 
 -- According to http://www.haskell.org/onlinereport/literate.html either
@@ -542,15 +548,15 @@ dirToFiles followSyms suffixes p = do
         then return []
         else do
           -- filter . .. and hidden files .*
-          contents <- filter ((/=) '.' . head) `fmap` getDirectoryContents p
+          contents <- filter (not . isPrefixOf ".") `fmap` getDirectoryContents p
           concat `fmap` mapM (dirToFiles followSyms suffixes . (</>) p) contents
     else return [p | matchingSuffix ]
   where matchingSuffix = any (`isSuffixOf` p) suffixes
 
 concatTokens :: [Token] -> String
-concatTokens = smartUnwords . map (\(Token name _) -> name) .  filter (not . isNewLine Nothing)
+concatTokens = smartUnwords . mapMaybe _TokenName
   where smartUnwords [] = []
-        smartUnwords a = foldr (\v -> (glueNext v ++)) "" $ a `zip` tail (a ++ [""])
+        smartUnwords a = foldr (\v -> (glueNext v ++)) "" $ a `zip` drop 1 (a ++ [""])
         glueNext (a@("("), _) = a
         glueNext (a, ")")     = a
         glueNext (a@("["), _) = a
@@ -559,24 +565,52 @@ concatTokens = smartUnwords . map (\(Token name _) -> name) .  filter (not . isN
         glueNext (a, "")      = a
         glueNext (a, _)       = a ++ " "
 
+{- | 'splitDropWhen' @p xs@ splits @xs@ at those elements satisfying @p@,
+dropping those elements. Equivalently, it breaks @xs@ into contiguous
+segments of elements not satisfying @p@
+-}
+splitDropWhen :: (a -> Bool) -> [a] -> [[a]]
+splitDropWhen p = unfoldr $ \es ->
+  if null es
+    then Nothing
+    else Just (breakDrop p es)
+
+{- | 'breakDrop' @p xs@ returns a tuple whose first element is the longest
+prefix of @xs@ not satsifying @p@, and whose second element is the longest
+suffix of the remainder of @xs@ not starting with an element satisfying @p@.
+-}
+breakDrop :: (a -> Bool) -> [a] -> ([a], [a])
+breakDrop p xs =
+  let
+    (pre, t) = break p xs
+    (_, post) = break (not . p) t
+   in
+    (pre, post)
+
 commaSep :: [Token] -> [[Token]]
-commaSep = go True [] where
-  go _   acc [] = filter (not . null) $ reverse acc
-  go _   acc (Token "," _ : ts) = go True acc ts
-  go new acc (t : ts) = go False acc' ts
-    where
-    acc'
-      | new = [t] : acc
-      | a:as <- acc = (t:a) : as
-      | otherwise = [[t]]
+commaSep = filter (not . null) . splitDropWhen ((== ",") . tokenString)
 
 extractOperator :: [Token] -> ([String], [Token])
-extractOperator (Token "(" _ : ts) = (names, post)
-  where
-  (pre, _:post) = break ((== ")") . tokenString) ts
-  flatNames = foldr ((++) . tokenString) "" . filter (not . isNewLine Nothing)
-  names = case commaSep ts of
-    [only] -> ["(" ++ flatNames ts ++ ")"]
+extractOperator ts@(Token "(" _ : _) = (names, post)
+ where
+  -- The index of the closing parenthesis in a parenthesized set of nested parens
+  -- (detected as the paren making the nesting level =0)
+  parenSpan =
+    maybe 0 (+1)
+    . findIndex (==0) . drop 1 . scanl' (+) 0 . map nestingDelta
+   where
+      nestingDelta :: Token -> Int
+      nestingDelta (Token "(" _) = 1
+      nestingDelta (Token ")" _) = -1
+      nestingDelta _             = 0
+  -- by splitting just before the closing paren, we save having to rewalk the
+  -- string to deparenthesize the external parentheses
+  (pre, post) = both (drop 1) $ splitAt (parenSpan ts - 1) ts
+   where
+    both f (x, y) = (f x, f y)
+  flatNames = concat . mapMaybe _TokenName
+  names = case commaSep pre of
+    [only] -> ["(" ++ flatNames only ++ ")"]
     tss -> map flatNames tss
 -- impossible
 extractOperator _ = ([], [])
