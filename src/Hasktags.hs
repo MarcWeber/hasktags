@@ -19,8 +19,8 @@ module Hasktags (
 import           Control.Monad              (when)
 import           Control.Arrow              ((***))
 import qualified Data.ByteString.Char8 as BS (ByteString, readFile, unpack)
-import qualified Data.ByteString.UTF8  as BS8 (fromString)
-import           Data.Char                  (isSpace)
+import qualified Data.ByteString.UTF8  as BS8 (fromString, toString)
+import           Data.Char                  (isAlpha, isSpace)
 import           Data.String                (IsString(..))
 import           Data.List                  (isPrefixOf, isSuffixOf, groupBy,
                                              tails, nub)
@@ -197,14 +197,6 @@ findWithCache cache filename = do
           when cache (writeFile cacheFilename (encodeJSON filedata))
           return filedata
 
--- eg Data.Text says that using ByteStrings could be fastest depending on ghc
--- platform and whatnot - so let's keep the hacky BS.readFile >>= BS.unpack
--- usage till there is a problem, still need to match utf-8 chars like this: ⇒
--- to get correct class names, eg MonadBaseControl case (testcase testcases/monad-base-control.hs)
--- so use the same conversion which is applied to files when they got read ..
-utf8_to_char8_hack :: String -> String
-utf8_to_char8_hack = BS.unpack . BS8.fromString
-
 -- Find the definitions in a file
 findThings :: FileName -> IO FileData
 findThings filename =
@@ -212,7 +204,7 @@ findThings filename =
 
 findThingsInBS :: String -> BS.ByteString -> FileData
 findThingsInBS filename bs = do
-        let aslines = lines $ BS.unpack bs
+        let aslines = lines $ BS8.toString bs
 
         let stripNonHaskellLines = let
                   emptyLine = all (all isSpace . tokenString)
@@ -240,7 +232,7 @@ findThingsInBS filename bs = do
                         debugStep "stripNonHaskellLines" $ stripNonHaskellLines
                       $ debugStep "stripslcomments" $ stripslcomments
                       $ debugStep "splitByNL" $ splitByNL Nothing
-                      $ debugStep "stripblockcomments pipe" $ stripblockcomments
+                      $ debugStep "stripblockcomments pipe" $ stripblockcomments 0
                       $ concat
                       $ zipWith3 (withline filename)
                                  (map
@@ -314,22 +306,17 @@ stripslcomments = let f (NewLine _ : Token ('-':'-':_) _ : _) = False
                       isCmt _                                 = False
                   in map (takeWhile (not . isCmt)) . filter f
 
-stripblockcomments :: [Token] -> [Token]
-stripblockcomments (Token "{-" pos : xs) =
-  trace_ "{- found at " (show pos) $
-  afterblockcomend xs
-stripblockcomments (x:xs) = x:stripblockcomments xs
-stripblockcomments [] = []
-
-afterblockcomend :: [Token] -> [Token]
-afterblockcomend (t@(Token _ pos):xs)
- | contains "-}" (tokenString t) =
-   trace_ "-} found at " (show pos) $
-   stripblockcomments xs
- | otherwise           = afterblockcomend xs
-afterblockcomend [] = []
-afterblockcomend (_:xs) = afterblockcomend xs
-
+stripblockcomments :: Int -> [Token] -> [Token]
+stripblockcomments nest (t:ts)
+  | Token str pos <- t, "{-" `isPrefixOf` str
+  = trace_ (str ++ " found at") (show pos)
+  $ stripblockcomments (nest+1) ts
+  | nest <= 0 = t:stripblockcomments nest ts
+  | Token str pos <- t, "-}" `isSuffixOf` str
+  = trace_ (str ++ " found at ") (show pos)
+  $ stripblockcomments (max 0 (nest-1)) ts
+  | otherwise = stripblockcomments nest ts
+stripblockcomments _ [] = []
 
 -- does one string contain another string
 
@@ -383,7 +370,7 @@ findstuff tokens@(Token "class" _ : xs) _ =
             = case (head'
                   . dropWhile isParenOpen
                   . reverse
-                  . takeWhile ((not . (`elem` ["=>", utf8_to_char8_hack "⇒"])) . tokenString)
+                  . takeWhile ((not . (`elem` ["=>", "⇒"])) . tokenString)
                   . reverse) lst of
               (Just (Token name p)) -> Just $ FoundThing FTClass name p
               _                     -> Nothing
@@ -453,7 +440,8 @@ findInfix x scope
 
 findF :: [Token] -> Scope -> [FoundThing]
 findF ts@(Token "(" p : _) scope =
-    let (names, xs) = extractOperator ts in
+    let (names0, xs) = extractOperator ts
+        names = filter ((/= "()")) names0 in
     [FoundThing (FTFuncImpl scope) name p | name <- names, any (("=" ==) . tokenString) xs]
 findF (Token name p : xs) scope =
     [FoundThing (FTFuncImpl scope) name p | any (("=" ==) . tokenString) xs]
@@ -570,13 +558,40 @@ commaSep = go True [] where
       | a:as <- acc = (t:a) : as
       | otherwise = [[t]]
 
+-- Breaks a token stream at an appropriate closing paren,
+-- assuming one had just been removed from the input stream.
+-- The closing paren is omitted.
+--
+-- Matching parentheses are kept track of, so breaking
+--
+--   ((+++), (---))
+--
+-- will work correctly.
+parenBreak :: [Token] -> ([Token], [Token])
+parenBreak = go 1 [] where
+  adj t lvl
+    | tokenString t == "(" = lvl+1
+    | tokenString t == ")" = lvl-1
+    | otherwise = lvl
+
+  go lvl acc ts
+    | lvl <= 0   = (reverse $ drop 1 acc, ts)
+    | [] <- ts   = (reverse acc, [])
+    | t:ts <- ts = go (adj t lvl) (t:acc) ts
+
 extractOperator :: [Token] -> ([String], [Token])
 extractOperator (Token "(" _ : ts) = (names, post)
   where
-  (pre, _:post) = break ((== ")") . tokenString) ts
-  flatNames = foldr ((++) . tokenString) "" . filter (not . isNewLine Nothing)
-  names = case commaSep ts of
-    [only] -> ["(" ++ flatNames ts ++ ")"]
+  fixOper s
+    | c:_ <- s, isAlpha c || c == '_' = s
+    | otherwise = "(" ++ s ++ ")"
+
+  (pre, post) = parenBreak ts
+
+  flatNames = foldr ((++) . tokenString) "" . reverse . filter (not . isNewLine Nothing)
+
+  names = case commaSep pre of
+    [only] -> [fixOper $ flatNames only]
     tss -> map flatNames tss
 -- impossible
 extractOperator _ = ([], [])
